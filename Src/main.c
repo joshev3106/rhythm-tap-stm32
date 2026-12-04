@@ -9,7 +9,7 @@
 #define GOOD_US      90000
 #define DEBOUNCE_US  30000
 
-/* ---------- mode game: 2 tim rebutan 6 PERFECT ---------- */
+/* ---------- mode game: 2 tim rebutan 3 PERFECT ---------- */
 // Tim A = tombol PB12, PB13 (lane 0, 1) | Tim B = tombol PB14, PB15 (lane 2, 3)
 #define WIN_PERFECTS 3            // jumlah PERFECT yang dibutuhkan untuk menang
 #define GAME_MS      12000        // batas waktu ronde (ms), lewat = ZONK
@@ -468,8 +468,11 @@ static void wait_for_start(void)
             break;
         }
         if (press_flag) {
-            uart_puts("START: tombol\r\n");
-            break;
+            if ((int32_t)(micros() - clap_lock_until) >= 0) {   // masa kunci 1 detik udah lewat
+                uart_puts("START: tombol\r\n");
+                break;
+            }
+            press_flag = 0;                                     // masih masa kunci, abaikan
         }
 #if MIC_DEBUG
         if (micros() - last_dbg > 200000) {
@@ -532,6 +535,7 @@ int main(void)
         wait_for_start();
 
         play_tune(start_tune, sizeof(start_tune) / sizeof(start_tune[0]));
+        __disable_irq(); evq_tail = evq_head; __enable_irq();
 
         set_tempo(120, 2);                              // 250 ms per step
         game_end_at = micros() + (uint32_t)GAME_MS * 1000;
@@ -581,6 +585,7 @@ int main(void)
 
         // ronde selesai: hentikan scroll, lalu bunyikan hasil
         TIM2->CR1 &= ~TIM_CR1_CEN;
+        while (buz_on && (int32_t)(micros() - buz_off_at) < 0) {}   // biarkan not terakhir selesai
         buz_stop();
 
         uart_puts("SKOR A "); uart_putint(score_perfect[0]);
