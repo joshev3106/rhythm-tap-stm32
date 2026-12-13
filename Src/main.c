@@ -9,7 +9,11 @@
 #define GOOD_US      90000
 #define DEBOUNCE_US  30000
 
+
 /* ---------- mode game: 2 tim rebutan 10 poin ---------- */
+=======
+/* ---------- mode game: 2 tim rebutan 3 PERFECT ---------- */
+>>>>>>> 3cd80e9c2b5aa48d9207f21fded2b6f86a003401
 // Tim A = tombol PB12, PB13 (lane 0, 1) | Tim B = tombol PB14, PB15 (lane 2, 3)
 #define WIN_POINTS      10        // tim yang lebih dulu mencapai poin ini menang
 #define POINT_PERFECT    2        // poin untuk PERFECT
@@ -945,9 +949,13 @@ int main(void)
         wait_for_start();
 
         play_tune(start_tune, sizeof(start_tune) / sizeof(start_tune[0]));
+
         __disable_irq(); evq_tail = evq_head; __enable_irq();   // buang tekanan saat melodi pembuka
         ui_status("");                                  // hapus teks "tepuk untuk mulai"
         oled_flush_all();
+=======
+        __disable_irq(); evq_tail = evq_head; __enable_irq();
+>>>>>>> 3cd80e9c2b5aa48d9207f21fded2b6f86a003401
 
         set_tempo(tempo_bpm, 2);                        // bawaan 120 BPM = 250 ms per langkah
         game_end_at = micros() + (uint32_t)GAME_MS * 1000;
@@ -1015,7 +1023,10 @@ int main(void)
 
         // ronde selesai: hentikan scroll, lalu bunyikan hasil
         TIM2->CR1 &= ~TIM_CR1_CEN;
+
         TIM3->CR1 &= ~TIM_CR1_CEN;
+=======
+>>>>>>> 3cd80e9c2b5aa48d9207f21fded2b6f86a003401
         while (buz_on && (int32_t)(micros() - buz_off_at) < 0) {}   // biarkan not terakhir selesai
         buz_stop();
 
