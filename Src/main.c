@@ -9,10 +9,13 @@
 #define GOOD_US      90000
 #define DEBOUNCE_US  30000
 
-/* ---------- mode game: 2 tim rebutan 6 PERFECT ---------- */
+/* ---------- mode game: 2 tim rebutan 10 poin ---------- */
 // Tim A = tombol PB12, PB13 (lane 0, 1) | Tim B = tombol PB14, PB15 (lane 2, 3)
-#define WIN_PERFECTS 3            // jumlah PERFECT yang dibutuhkan untuk menang
-#define GAME_MS      12000        // batas waktu ronde (ms), lewat = ZONK
+#define WIN_POINTS      10        // tim yang lebih dulu mencapai poin ini menang
+#define POINT_PERFECT    2        // poin untuk PERFECT
+#define POINT_GOOD       1        // poin untuk GOOD
+#define POINT_WRONG      1        // salah tekan: poin dikurangi segini (minimal 0)
+#define GAME_MS      12000        // batas waktu ronde (ms); habis = poin tertinggi menang, seri = ZONK
 
 /* ---------- mic MAX9814 (PA1 = ADC1_IN1) ---------- */
 // Deteksi tepuk = lonjakan amplitudo (peak-to-peak 5 ms) yang jauh di atas derau latar.
@@ -25,13 +28,20 @@
 #define LATCH_HIGH   (GPIOA->BSRR = (1U << 4))
 #define LATCH_LOW    (GPIOA->BSRR = (1U << 20))
 
-// tiap byte = 1 step, bit0..3 = lane 0..3
-static const uint8_t chart[] = {
+// Pola lagu: tiap byte = 1 langkah, bit0..3 = lane 1..4. Di RAM supaya bisa diganti dari PC
+// lewat UART (perintah S, lihat bagian "perintah dari PC"). Isi awal = pola bawaan.
+#define CHART_MAX 128
+static uint8_t chart[CHART_MAX] = {
     0x1,0x0,0x2,0x0,0x4,0x0,0x8,0x0,
     0x1,0x2,0x4,0x8,0x0,0x0,0x9,0x0,
     0x6,0x0,0xF,0x0,0x0,0x0,0x0,0x0,
 };
-#define CHART_LEN (sizeof(chart))
+static volatile uint16_t chart_len = 24;         // jumlah langkah yang dipakai
+
+// TIM3 = tempo lagu (mengambil baris pola berikutnya), TIM2 = kecepatan scroll LED.
+// SCROLL_DIV 1 = LED maju satu posisi tiap langkah lagu. 2 = scroll 2x lebih cepat dari tempo
+// (not lebih cepat sampai target). Tidak boleh 0.
+#define SCROLL_DIV    1
 
 /* ---------- buzzer (PB6) ---------- */
 // 0 = buzzer PASIF -> PB6 = PWM TIM4_CH1, nada mengikuti melodi
@@ -55,11 +65,13 @@ static const uint8_t chart[] = {
 
 typedef struct { uint16_t f, ms; } Tone;
 
-// Melodi progres: tiap PERFECT sebuah tim membunyikan not berikutnya (Twinkle: C C G)
-// Jumlah isi harus sama dengan WIN_PERFECTS
-static const uint16_t melody[WIN_PERFECTS] = {
-    NOTE_C6, NOTE_C6, NOTE_G6
+// Melodi progres (Twinkle Twinkle): tiap PERFECT sebuah tim membunyikan not berikutnya.
+// GOOD membunyikan not yang sedang menunggu tanpa memajukan melodi. Melodi berulang dari awal.
+static const uint16_t melody[] = {
+    NOTE_C6, NOTE_C6, NOTE_G6, NOTE_G6, NOTE_A6, NOTE_A6, NOTE_G6,
+    NOTE_F6, NOTE_F6, NOTE_E6, NOTE_E6, NOTE_D6, NOTE_D6, NOTE_C6,
 };
+#define MELODY_LEN (sizeof(melody) / sizeof(melody[0]))
 
 static const Tone start_tune[] = {      // pembuka ronde
     { NOTE_C6, 100 }, { NOTE_E6, 100 }, { NOTE_G6, 100 },
@@ -94,10 +106,14 @@ static volatile Note     notes[LANES][2];
 static volatile uint32_t last_edge[LANES];
 static volatile uint8_t  frame_dirty = 1;
 static volatile uint16_t chart_idx;
-static volatile uint32_t step_us;
+static volatile uint32_t step_us;            // periode tempo lagu / TIM3 (us)
+static volatile uint32_t scroll_us;          // periode scroll LED / TIM2 (us) = step_us / SCROLL_DIV
+static volatile uint8_t  spawn_row;          // baris pola dari TIM3, disuntik TIM2 ke posisi 1
+static uint16_t tempo_bpm = 120;             // tempo lagu, bisa diubah dari PC (perintah T)
 static volatile uint8_t  press_flag;         // di-set tiap tombol valid ditekan (buat start)
 
-static uint8_t  score_perfect[2];            // PERFECT per tim: 0 = A, 1 = B
+static uint8_t  score[2];                    // poin per tim: 0 = A, 1 = B
+static uint8_t  mel_idx[2];                  // not melodi berikutnya per tim (maju tiap PERFECT)
 static uint8_t  winner = 0xFF;               // 0xFF = belum ada pemenang
 static uint32_t game_end_at;                 // batas waktu ronde (us)
 
@@ -162,6 +178,17 @@ static void gpio_init(void)
     GPIOB->AFR[0] = (GPIOB->AFR[0] & ~(0xFU << 24)) | (2U << 24);
 #endif
 
+    // PA2 -> AF3 (TIM9_CH1), sinyal servo
+    GPIOA->MODER  = (GPIOA->MODER & ~(3U << 4)) | (2U << 4);
+    GPIOA->AFR[0] = (GPIOA->AFR[0] & ~(0xFU << 8)) | (3U << 8);
+
+    // PB8 (SCL), PB9 (SDA) -> AF4 (I2C1), open-drain + pull-up
+    GPIOB->MODER    = (GPIOB->MODER & ~((3U << 16) | (3U << 18))) | (2U << 16) | (2U << 18);
+    GPIOB->OTYPER  |= (1U << 8) | (1U << 9);
+    GPIOB->OSPEEDR |= (3U << 16) | (3U << 18);
+    GPIOB->PUPDR    = (GPIOB->PUPDR & ~((3U << 16) | (3U << 18))) | (1U << 16) | (1U << 18);
+    GPIOB->AFR[1]   = (GPIOB->AFR[1] & ~((0xFU << 0) | (0xFU << 4))) | (4U << 0) | (4U << 4);
+
     // PB12..PB15 input pull-up
     GPIOB->MODER &= ~(0xFFU << 24);
     GPIOB->PUPDR = (GPIOB->PUPDR & ~(0xFFU << 24)) | (0x55U << 24);
@@ -179,7 +206,9 @@ static void uart1_init(void)
 {
     RCC->APB2ENR |= RCC_APB2ENR_USART1EN;
     USART1->BRR = (F_CPU + 57600) / 115200;          // 115200 baud
-    USART1->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_UE;
+    USART1->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_RXNEIE | USART_CR1_UE;
+    NVIC_SetPriority(USART1_IRQn, 2);                  // di bawah TIM2/TIM3/EXTI (prioritas 1)
+    NVIC_EnableIRQ(USART1_IRQn);
 }
 
 static void tim5_init(void)                            // timestamp 1 MHz, 32-bit
@@ -199,6 +228,16 @@ static void tim2_init(void)                            // scroll, 10 kHz tick
     TIM2->DIER = TIM_DIER_UIE;
     NVIC_SetPriority(TIM2_IRQn, 1);
     NVIC_EnableIRQ(TIM2_IRQn);
+}
+
+static void tim3_init(void)                            // tempo lagu, 10 kHz tick
+{
+    RCC->APB1ENR |= RCC_APB1ENR_TIM3EN;
+    TIM3->PSC  = F_CPU / 10000 - 1;
+    TIM3->CR1  = TIM_CR1_URS;                          // UG gak nge-trigger interrupt
+    TIM3->DIER = TIM_DIER_UIE;
+    NVIC_SetPriority(TIM3_IRQn, 1);                    // sama dgn TIM2/EXTI -> gak saling preempt
+    NVIC_EnableIRQ(TIM3_IRQn);
 }
 
 static void exti_init(void)
@@ -241,11 +280,16 @@ static void buzzer_init(void)
 
 static void set_tempo(uint16_t bpm, uint8_t steps_per_beat)
 {
-    uint32_t ticks = 600000UL / ((uint32_t)bpm * steps_per_beat);  // satuan 0.1 ms
+    uint32_t ticks  = 600000UL / ((uint32_t)bpm * steps_per_beat);  // periode tempo, satuan 0.1 ms
+    uint32_t sticks = ticks / SCROLL_DIV;                           // periode scroll
     step_us   = ticks * 100;
-    TIM2->ARR = ticks - 1;
-    TIM2->EGR = TIM_EGR_UG;                            // reload ARR, reset CNT
-    TIM2->CR1 |= TIM_CR1_CEN;
+    scroll_us = sticks * 100;
+    TIM3->ARR = ticks - 1;                             // tempo lagu
+    TIM2->ARR = sticks - 1;                            // kecepatan scroll
+    TIM3->EGR = TIM_EGR_UG;                            // reload ARR, reset CNT
+    TIM2->EGR = TIM_EGR_UG;
+    TIM2->CR1 |= TIM_CR1_CEN;                          // dimulai berurutan agar fasenya sejajar
+    TIM3->CR1 |= TIM_CR1_CEN;
 }
 
 /* ---------- driver ---------- */
@@ -274,6 +318,242 @@ static void uart_putint(int32_t v)
     if (v < 0) { uart_putc('-'); v = -v; } else uart_putc('+');
     do { buf[i++] = '0' + v % 10; v /= 10; } while (v);
     while (i) uart_putc(buf[--i]);
+}
+
+/* ---------- servo SG90 (PA2 = TIM9_CH1) ---------- */
+#define SERVO_MID_US   1500       // pulsa 1,5 ms = posisi tengah (skor seri)
+#define SERVO_SPAN_US   500       // simpangan maksimum: 1000 us (tim A unggul) .. 2000 us (tim B unggul)
+
+static void servo_init(void)
+{
+    RCC->APB2ENR |= RCC_APB2ENR_TIM9EN;
+    TIM9->PSC   = F_CPU / 1000000 - 1;                 // tick 1 MHz
+    TIM9->ARR   = 19999;                               // 20 ms = 50 Hz
+    TIM9->CCR1  = SERVO_MID_US;
+    TIM9->CCMR1 = TIM_CCMR1_OC1M_1 | TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1PE;   // PWM mode 1
+    TIM9->CCER  = TIM_CCER_CC1E;
+    TIM9->EGR   = TIM_EGR_UG;
+    TIM9->CR1   = TIM_CR1_CEN;
+}
+
+static void servo_set_us(uint16_t us) { TIM9->CCR1 = us; }
+
+static void servo_follow_score(void)                   // servo menunjuk tim yang unggul
+{
+    int diff = (int)score[1] - (int)score[0];          // positif = tim B unggul
+    if (diff >  WIN_POINTS) diff =  WIN_POINTS;
+    if (diff < -WIN_POINTS) diff = -WIN_POINTS;
+    servo_set_us((uint16_t)(SERVO_MID_US + diff * SERVO_SPAN_US / WIN_POINTS));
+}
+
+/* ---------- I2C1 (PB8 = SCL, PB9 = SDA) ---------- */
+#define I2C_FAST      1           // 1 = ~380 kHz, 0 = 100 kHz (pakai 0 kalau layar tidak stabil)
+#define I2C_TO_US     3000        // batas tunggu per langkah, supaya tidak hang kalau OLED tidak ada
+
+static void i2c1_init(void)
+{
+    RCC->APB1ENR |= RCC_APB1ENR_I2C1EN;
+    I2C1->CR1 = I2C_CR1_SWRST;
+    I2C1->CR1 = 0;
+    I2C1->CR2 = 16;                                    // fPCLK1 = 16 MHz
+#if I2C_FAST
+    I2C1->CCR   = I2C_CCR_FS | 14;                     // 16 MHz / (3 x 14) = ~381 kHz
+    I2C1->TRISE = 5;
+#else
+    I2C1->CCR   = 80;                                  // 16 MHz / (2 x 80) = 100 kHz
+    I2C1->TRISE = 17;
+#endif
+    I2C1->CR1 = I2C_CR1_PE;
+}
+
+static int i2c_wait(uint32_t mask)                     // 1 = flag muncul, 0 = NACK atau timeout
+{
+    uint32_t t0 = micros();
+    while (!(I2C1->SR1 & mask)) {
+        if (I2C1->SR1 & I2C_SR1_AF) return 0;
+        if (micros() - t0 > I2C_TO_US) return 0;
+    }
+    return 1;
+}
+
+static int i2c_begin(uint8_t addr7)                    // START + alamat (tulis)
+{
+    I2C1->CR1 |= I2C_CR1_START;
+    if (!i2c_wait(I2C_SR1_SB)) return 0;
+    I2C1->DR = (uint8_t)(addr7 << 1);
+    if (!i2c_wait(I2C_SR1_ADDR)) return 0;
+    (void)I2C1->SR1;                                   // baca SR1 lalu SR2 = hapus flag ADDR
+    (void)I2C1->SR2;
+    return 1;
+}
+
+static int i2c_put(uint8_t b)
+{
+    if (!i2c_wait(I2C_SR1_TXE)) return 0;
+    I2C1->DR = b;
+    return 1;
+}
+
+static int i2c_end(void)                               // tunggu byte terakhir keluar, lalu STOP
+{
+    int ok = i2c_wait(I2C_SR1_BTF);
+    I2C1->CR1 |= I2C_CR1_STOP;
+    return ok;
+}
+
+/* ---------- OLED SSD1306 128x64 (alamat I2C 0x3C) ---------- */
+#define OLED_ADDR   0x3C
+
+static uint8_t oled_buf[8][128];                       // framebuffer: 8 halaman x 128 kolom
+static uint8_t oled_dirty;                             // bit n = halaman n perlu dikirim
+static uint8_t oled_ok;                                // 0 = OLED tidak terdeteksi, semua fungsi OLED dilewati
+
+static int oled_write(uint8_t ctrl, const uint8_t *d, uint16_t n)   // ctrl: 0x00 = perintah, 0x40 = data
+{
+    int ok = i2c_begin(OLED_ADDR) && i2c_put(ctrl);
+    for (uint16_t i = 0; ok && i < n; i++) ok = i2c_put(d[i]);
+    if (ok) ok = i2c_end();
+    else {
+        I2C1->CR1 |= I2C_CR1_STOP;
+        I2C1->SR1 &= ~I2C_SR1_AF;
+    }
+    return ok;
+}
+
+static void oled_pixel(int x, int y)
+{
+    if ((unsigned)x >= 128 || (unsigned)y >= 64) return;
+    oled_buf[y >> 3][x] |= (uint8_t)(1U << (y & 7));
+    oled_dirty |= (uint8_t)(1U << (y >> 3));
+}
+
+static void oled_clear_pages(uint8_t first, uint8_t last)
+{
+    for (uint8_t p = first; p <= last; p++) {
+        for (int x = 0; x < 128; x++) oled_buf[p][x] = 0;
+        oled_dirty |= (uint8_t)(1U << p);
+    }
+}
+
+// font 5x7, per kolom, bit0 = baris paling atas. Urutan harus sama dengan font_chars.
+static const char font_chars[] = " -!0123456789:ABCEGHIKLMNOPRSTUYZ";
+static const uint8_t font5x7[][5] = {
+    {0x00,0x00,0x00,0x00,0x00}, {0x08,0x08,0x08,0x08,0x08}, {0x00,0x00,0x5F,0x00,0x00},
+    {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00}, {0x42,0x61,0x51,0x49,0x46},
+    {0x21,0x41,0x45,0x4B,0x31}, {0x18,0x14,0x12,0x7F,0x10}, {0x27,0x45,0x45,0x45,0x39},
+    {0x3C,0x4A,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03}, {0x36,0x49,0x49,0x49,0x36},
+    {0x06,0x49,0x49,0x29,0x1E}, {0x00,0x36,0x36,0x00,0x00},
+    {0x7E,0x11,0x11,0x11,0x7E}, /* A */ {0x7F,0x49,0x49,0x49,0x36}, /* B */
+    {0x3E,0x41,0x41,0x41,0x22}, /* C */ {0x7F,0x49,0x49,0x49,0x41}, /* E */
+    {0x3E,0x41,0x49,0x49,0x7A}, /* G */ {0x7F,0x08,0x08,0x08,0x7F}, /* H */
+    {0x00,0x41,0x7F,0x41,0x00}, /* I */ {0x7F,0x08,0x14,0x22,0x41}, /* K */
+    {0x7F,0x40,0x40,0x40,0x40}, /* L */ {0x7F,0x02,0x0C,0x02,0x7F}, /* M */
+    {0x7F,0x04,0x08,0x10,0x7F}, /* N */ {0x3E,0x41,0x41,0x41,0x3E}, /* O */
+    {0x7F,0x09,0x09,0x09,0x06}, /* P */ {0x7F,0x09,0x19,0x29,0x46}, /* R */
+    {0x46,0x49,0x49,0x49,0x31}, /* S */ {0x01,0x01,0x7F,0x01,0x01}, /* T */
+    {0x3F,0x40,0x40,0x40,0x3F}, /* U */ {0x03,0x04,0x78,0x04,0x03}, /* Y */
+    {0x61,0x51,0x49,0x45,0x43}, /* Z */
+};
+
+static void oled_glyph(int x, int y, char c, int sc)   // sc = skala (1 = 5x7 piksel)
+{
+    const uint8_t *g = font5x7[0];                     // karakter tak dikenal = spasi
+    for (unsigned i = 0; i < sizeof(font_chars) - 1; i++)
+        if (font_chars[i] == c) { g = font5x7[i]; break; }
+    for (int col = 0; col < 5; col++)
+        for (int row = 0; row < 7; row++)
+            if (g[col] & (1U << row))
+                for (int dx = 0; dx < sc; dx++)
+                    for (int dy = 0; dy < sc; dy++)
+                        oled_pixel(x + col * sc + dx, y + row * sc + dy);
+}
+
+static void oled_text(int x, int y, const char *str, int sc)
+{
+    while (*str) { oled_glyph(x, y, *str++, sc); x += 6 * sc; }
+}
+
+static void oled_service(void)                         // kirim SATU halaman kotor per panggilan (maks ~3 ms)
+{
+    if (!oled_ok || !oled_dirty) return;
+    uint8_t p = 0;
+    while (!(oled_dirty & (1U << p))) p++;
+    const uint8_t cmd[6] = { 0x21, 0, 127, 0x22, p, p };   // kolom 0-127, halaman p
+    if (oled_write(0x00, cmd, sizeof(cmd)) && oled_write(0x40, oled_buf[p], 128))
+        oled_dirty &= (uint8_t)~(1U << p);
+    else
+        oled_ok = 0;
+}
+
+static void oled_flush_all(void)                       // blocking, hanya di luar ronde
+{
+    while (oled_ok && oled_dirty) oled_service();
+}
+
+static const uint8_t oled_init_cmds[] = {
+    0xAE,             // display off
+    0xD5, 0x80,       // clock divide
+    0xA8, 0x3F,       // multiplex 1/64
+    0xD3, 0x00,       // display offset
+    0x40,             // start line 0
+    0x8D, 0x14,       // charge pump on
+    0x20, 0x00,       // horizontal addressing mode
+    0xA1,             // segment remap
+    0xC8,             // COM scan terbalik
+    0xDA, 0x12,       // COM pins
+    0x81, 0xCF,       // kontras
+    0xD9, 0xF1,       // pre-charge
+    0xDB, 0x40,       // VCOMH
+    0xA4,             // tampilkan isi RAM
+    0xA6,             // normal (bukan inverse)
+    0xAF,             // display on
+};
+
+static void oled_init(void)
+{
+    delay_ms(100);                                     // tunggu OLED siap setelah dinyalakan
+    if (oled_write(0x00, oled_init_cmds, sizeof(oled_init_cmds))) {
+        oled_ok = 1;
+        oled_clear_pages(0, 7);
+        oled_flush_all();
+        uart_puts("OLED ok\r\n");
+    } else {
+        oled_ok = 0;
+        uart_puts("OLED tidak ditemukan (cek PB8/PB9, 3V3, GND)\r\n");
+    }
+}
+
+/* ---------- tampilan skor ---------- */
+static void ui_num(int x, int y, uint8_t v)            // angka 0..99, skala 3 (15x21 piksel per digit)
+{
+    char b[3];
+    if (v > 99) v = 99;
+    if (v >= 10) { b[0] = (char)('0' + v / 10); b[1] = (char)('0' + v % 10); b[2] = 0; }
+    else         { b[0] = (char)('0' + v); b[1] = 0; }
+    oled_text(x, y, b, 3);
+}
+
+static void ui_scores(void)                            // halaman 2-4 = skor besar
+{
+    oled_clear_pages(2, 4);
+    ui_num(14, 16, score[0]);
+    ui_num(78, 16, score[1]);
+}
+
+static void ui_status(const char *msg)                 // halaman 7 = baris status
+{
+    oled_clear_pages(7, 7);
+    oled_text(2, 56, msg, 1);
+}
+
+static void ui_idle(void)                              // layar sebelum ronde dimulai
+{
+    oled_clear_pages(0, 7);
+    oled_text(14, 0, "TIM A", 1);
+    oled_text(78, 0, "TIM B", 1);
+    ui_scores();
+    oled_text(2, 56, "TEPUK UNTUK MULAI", 1);
+    oled_flush_all();
 }
 
 /* ---------- mic ---------- */
@@ -379,10 +659,12 @@ static void game_reset(void)                           // bersihkan state sebelu
         notes[l][1].live = 0;
     }
     chart_idx = 0;
+    spawn_row = 0;
     evq_tail = evq_head;
     frame_dirty = 1;
     __enable_irq();
-    score_perfect[0] = score_perfect[1] = 0;
+    score[0] = score[1] = 0;
+    mel_idx[0] = mel_idx[1] = 0;
     winner = 0xFF;
 }
 
@@ -393,8 +675,8 @@ void TIM2_IRQHandler(void)
     TIM2->SR = ~TIM_SR_UIF;
 
     uint32_t now = micros();
-    uint8_t row = chart[chart_idx];
-    chart_idx = (chart_idx + 1) % CHART_LEN;
+    uint8_t row = spawn_row;                           // baris dari TIM3 (tempo lagu), disuntik ke posisi 1
+    spawn_row = 0;
 
     for (int l = 0; l < LANES; l++) {
         uint8_t b = ((lane_bits[l] << 1) | ((row >> l) & 1)) & 0xF;
@@ -402,7 +684,7 @@ void TIM2_IRQHandler(void)
         if (b & 0x4) {                     // nyampe pos 2 -> masuk target tick berikutnya
             for (int s = 0; s < 2; s++) {
                 if (!notes[l][s].live) {
-                    notes[l][s].t = now + step_us;
+                    notes[l][s].t = now + scroll_us;
                     notes[l][s].live = 1;
                     break;
                 }
@@ -410,6 +692,31 @@ void TIM2_IRQHandler(void)
         }
     }
     frame_dirty = 1;
+}
+
+void TIM3_IRQHandler(void)                             // tempo lagu: ambil baris pola berikutnya
+{
+    if (!(TIM3->SR & TIM_SR_UIF)) return;
+    TIM3->SR = ~TIM_SR_UIF;
+
+    spawn_row = chart[chart_idx];                      // masuk ke lane pada langkah scroll berikutnya (TIM2)
+    chart_idx = (uint16_t)((chart_idx + 1) % chart_len);
+}
+
+#define RXQ_SIZE 256
+static volatile uint8_t  rxq[RXQ_SIZE];                // antrean byte dari PC
+static volatile uint16_t rx_head, rx_tail;
+
+void USART1_IRQHandler(void)                           // terima byte dari PC (RXNEIE)
+{
+    uint32_t sr = USART1->SR;
+    if (sr & (USART_SR_RXNE | USART_SR_ORE)) {
+        uint8_t c = (uint8_t)USART1->DR;               // baca SR lalu DR = hapus RXNE / ORE
+        if (sr & USART_SR_RXNE) {
+            uint16_t next = (uint16_t)((rx_head + 1) % RXQ_SIZE);
+            if (next != rx_tail) { rxq[rx_head] = c; rx_head = next; }
+        }
+    }
 }
 
 static void handle_edge(int l, uint32_t now)
@@ -450,10 +757,99 @@ void EXTI15_10_IRQHandler(void)
         if (pend & (1U << (12 + l))) handle_edge(l, now);
 }
 
+/* ---------- perintah dari PC lewat UART (diproses saat menunggu start) ---------- */
+// S<hex> : pola lagu. 1 digit hex = 1 langkah, bit0..3 = lane 1..4, maks 128 langkah.
+//          Contoh: S1020408012480090600F
+// T<bpm> : tempo lagu 40..240 BPM. Contoh: T140
+// ?      : tampilkan tempo dan pola yang aktif
+// Akhiri tiap perintah dengan Enter.
+static char     cmd_line[CHART_MAX + 4];
+static uint16_t cmd_len;
+
+static void uart_putu(uint32_t v)                      // angka tanpa tanda
+{
+    char buf[11];
+    int i = 0;
+    do { buf[i++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (i) uart_putc(buf[--i]);
+}
+
+static int hexval(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static void cmd_run(void)
+{
+    cmd_line[cmd_len] = 0;
+    char c0 = cmd_line[0];
+
+    if (c0 == 'S' || c0 == 's') {
+        uint16_t n = 0;
+        int ok = 1;
+        for (uint16_t i = 1; i < cmd_len; i++) {       // validasi dulu, pola lama tidak rusak kalau ada salah
+            if (cmd_line[i] == ' ') continue;
+            if (hexval(cmd_line[i]) < 0 || n >= CHART_MAX) { ok = 0; break; }
+            n++;
+        }
+        if (ok && n > 0) {
+            n = 0;
+            for (uint16_t i = 1; i < cmd_len; i++)
+                if (cmd_line[i] != ' ') chart[n++] = (uint8_t)hexval(cmd_line[i]);
+            chart_len = n;
+            chart_idx = 0;
+            uart_puts("OK pola "); uart_putu(n); uart_puts(" langkah\r\n");
+        } else {
+            uart_puts("ERR pola (hanya digit 0-9 A-F, maks 128 langkah)\r\n");
+        }
+    } else if (c0 == 'T' || c0 == 't') {
+        int v = 0;
+        int ok = (cmd_len > 1);
+        for (uint16_t i = 1; i < cmd_len; i++) {
+            if (cmd_line[i] < '0' || cmd_line[i] > '9' || v > 999) { ok = 0; break; }
+            v = v * 10 + (cmd_line[i] - '0');
+        }
+        if (ok && v >= 40 && v <= 240) {
+            tempo_bpm = (uint16_t)v;
+            uart_puts("OK tempo "); uart_putu((uint32_t)v); uart_puts(" BPM\r\n");
+        } else {
+            uart_puts("ERR tempo (40-240 BPM)\r\n");
+        }
+    } else if (c0 == '?') {
+        uart_puts("tempo "); uart_putu(tempo_bpm); uart_puts(" BPM, pola "); uart_putu(chart_len);
+        uart_puts(" langkah: ");
+        for (uint16_t i = 0; i < chart_len; i++) uart_putc("0123456789ABCDEF"[chart[i] & 0xF]);
+        uart_puts("\r\n");
+    } else {
+        uart_puts("Perintah: S<hex> pola, T<bpm> tempo, ? status\r\n");
+    }
+}
+
+static void uart_commands(void)                        // ambil byte dari antrean, jalankan per baris
+{
+    while (rx_tail != rx_head) {
+        char c = (char)rxq[rx_tail];
+        rx_tail = (uint16_t)((rx_tail + 1) % RXQ_SIZE);
+        if (c == '\r' || c == '\n') {
+            if (cmd_len > 0) cmd_run();
+            cmd_len = 0;
+        } else if (cmd_len < sizeof(cmd_line) - 1) {
+            cmd_line[cmd_len++] = c;
+        } else {
+            cmd_len = 0;                               // baris terlalu panjang: buang
+            uart_puts("ERR baris terlalu panjang\r\n");
+        }
+    }
+}
+
 /* ---------- start sync: tepuk tangan ATAU tombol ---------- */
 static void wait_for_start(void)
 {
     uart_puts("Tepuk tangan atau tekan tombol untuk mulai\r\n");
+    uart_puts("Perintah PC: S<hex> pola lagu, T<bpm> tempo, ? status\r\n");
     clap_lock_until = micros() + 1000000;               // abaikan tepukan 1 detik pertama
 
     __disable_irq();
@@ -463,13 +859,17 @@ static void wait_for_start(void)
     uint32_t last_dbg = micros();
 
     while (1) {
+        uart_commands();                                // pola / tempo dari PC
         if (mic_clap()) {
             uart_puts("START: clap\r\n");
             break;
         }
         if (press_flag) {
-            uart_puts("START: tombol\r\n");
-            break;
+            if ((int32_t)(micros() - clap_lock_until) >= 0) {   // masa kunci 1 detik udah lewat
+                uart_puts("START: tombol\r\n");
+                break;
+            }
+            press_flag = 0;                                     // masih masa kunci, abaikan
         }
 #if MIC_DEBUG
         if (micros() - last_dbg > 200000) {
@@ -501,10 +901,14 @@ int main(void)
     tim5_init();                                        // harus sebelum adc1_init (delay_ms)
     adc1_init();
     tim2_init();
+    tim3_init();
     exti_init();
     buzzer_init();
+    servo_init();
+    i2c1_init();
 
     uart_puts("Rhythm Tap ready\r\n");
+    oled_init();
 
     {                                                   // jingle tes buzzer: C-E-G
         static const uint16_t jingle[3] = { NOTE_C6, NOTE_E6, NOTE_G6 };
@@ -520,6 +924,13 @@ int main(void)
     for (int i = 0; i < 16; i++) { leds_write(1U << i); delay_ms(150); }
     leds_write(0);
 
+    if (oled_ok) {                                      // layar kalibrasi
+        oled_clear_pages(0, 7);
+        oled_text(4, 16, "RHYTHM TAP", 2);
+        oled_text(4, 48, "KALIBRASI MIC", 1);
+        oled_flush_all();
+    }
+
     // kalibrasi mic (ruangan sunyi)
     delay_ms(500);                                      // tunggu AGC mic stabil
     mic_calibrate();
@@ -529,15 +940,22 @@ int main(void)
     while (1) {                                         // satu putaran = satu ronde
         game_reset();
         leds_write(0);
+        servo_follow_score();                           // skor 0-0 -> servo di tengah
+        ui_idle();
         wait_for_start();
 
         play_tune(start_tune, sizeof(start_tune) / sizeof(start_tune[0]));
+        __disable_irq(); evq_tail = evq_head; __enable_irq();   // buang tekanan saat melodi pembuka
+        ui_status("");                                  // hapus teks "tepuk untuk mulai"
+        oled_flush_all();
 
-        set_tempo(120, 2);                              // 250 ms per step
+        set_tempo(tempo_bpm, 2);                        // bawaan 120 BPM = 250 ms per langkah
         game_end_at = micros() + (uint32_t)GAME_MS * 1000;
 
         while (winner == 0xFF && (int32_t)(micros() - game_end_at) < 0) {
             if (buz_on && (int32_t)(micros() - buz_off_at) >= 0) buz_stop();
+
+            oled_service();                             // kirim 1 halaman OLED per putaran
 
             if (frame_dirty) {
                 uint16_t f = 0;
@@ -564,34 +982,61 @@ int main(void)
                 evq_tail = (evq_tail + 1) % EVQ_SIZE;
                 uint8_t team = e.lane >> 1;             // lane 0,1 -> A ; lane 2,3 -> B
 
-                uart_putc('L'); uart_putc('0' + e.lane); uart_putc(' ');
+                uart_putc('L'); uart_putc((char)('1' + e.lane)); uart_putc(' ');   // lane dicetak 1-4
                 uart_puts(res_name[e.res]); uart_putc(' ');
                 uart_putint(e.diff_us / 1000); uart_puts("ms\r\n");
 
+                uint8_t changed = 0;
                 if (e.res == RES_PERFECT) {
-                    buz_play(melody[score_perfect[team]], PERFECT_MS);
-                    if (++score_perfect[team] >= WIN_PERFECTS) winner = team;
+                    buz_play(melody[mel_idx[team]], PERFECT_MS);
+                    mel_idx[team] = (uint8_t)((mel_idx[team] + 1) % MELODY_LEN);
+                    score[team] += POINT_PERFECT;
+                    changed = 1;
                 } else if (e.res == RES_GOOD) {
-                    buz_play(melody[score_perfect[team]], GOOD_MS);   // tidak memajukan hitungan
+                    buz_play(melody[mel_idx[team]], GOOD_MS);    // tidak memajukan melodi
+                    score[team] += POINT_GOOD;
+                    changed = 1;
                 } else if (e.res == RES_MISS) {
-                    buz_play(MISS_FREQ, MISS_MS);
+                    buz_play(MISS_FREQ, MISS_MS);                // not terlewat: tanpa pengurangan poin
+                } else {                                         // RES_EMPTY = salah tekan
+                    buz_play(MISS_FREQ, 80);
+                    if (score[team] > 0) {
+                        score[team] = (score[team] > POINT_WRONG) ? (uint8_t)(score[team] - POINT_WRONG) : 0;
+                        changed = 1;
+                    }
+                }
+                if (changed) {
+                    if (score[team] >= WIN_POINTS) winner = team;
+                    ui_scores();
+                    servo_follow_score();
                 }
             }
         }
 
         // ronde selesai: hentikan scroll, lalu bunyikan hasil
         TIM2->CR1 &= ~TIM_CR1_CEN;
+        TIM3->CR1 &= ~TIM_CR1_CEN;
+        while (buz_on && (int32_t)(micros() - buz_off_at) < 0) {}   // biarkan not terakhir selesai
         buz_stop();
 
-        uart_puts("SKOR A "); uart_putint(score_perfect[0]);
-        uart_puts(" B ");     uart_putint(score_perfect[1]); uart_puts("\r\n");
+        if (winner == 0xFF && score[0] != score[1])     // waktu habis: poin tertinggi menang
+            winner = (score[0] > score[1]) ? 0 : 1;
+
+        uart_puts("SKOR A "); uart_putint(score[0]);
+        uart_puts(" B ");     uart_putint(score[1]); uart_puts("\r\n");
 
         if (winner != 0xFF) {
             uart_puts(winner == 0 ? "MENANG: TIM A\r\n" : "MENANG: TIM B\r\n");
+            servo_set_us(winner == 0 ? SERVO_MID_US - SERVO_SPAN_US : SERVO_MID_US + SERVO_SPAN_US);
+            ui_status(winner == 0 ? "MENANG: TIM A" : "MENANG: TIM B");
+            oled_flush_all();
             leds_write(winner == 0 ? 0x00FF : 0xFF00);  // LED tim pemenang menyala
             play_tune(win_tune, sizeof(win_tune) / sizeof(win_tune[0]));
         } else {
             uart_puts("ZONK\r\n");
+            servo_set_us(SERVO_MID_US);
+            ui_status("SERI - ZONK");
+            oled_flush_all();
             leds_write(0);
             play_tune(zonk_tune, sizeof(zonk_tune) / sizeof(zonk_tune[0]));
         }
