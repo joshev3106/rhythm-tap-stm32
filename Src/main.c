@@ -719,12 +719,15 @@ void USART1_IRQHandler(void)                           // terima byte dari PC (R
     }
 }
 
+// pin tombol untuk line 1, 2, 3, 4
+static const uint8_t btn_pin[LANES] = { 15, 12, 14, 13 };
+
 static void handle_edge(int l, uint32_t now)
 {
     uint32_t dt = now - last_edge[l];
     last_edge[l] = now;
     if (dt < DEBOUNCE_US) return;                       // bounce
-    if (GPIOB->IDR & (1U << (12 + l))) return;          // release, bukan press
+    if (GPIOB->IDR & (1U << btn_pin[l])) return;          // release, bukan press
 
     press_flag = 1;                                     // ada tombol valid ditekan (dipakai buat start)
 
@@ -754,7 +757,7 @@ void EXTI15_10_IRQHandler(void)
     EXTI->PR = pend;                                    // write 1 to clear
 
     for (int l = 0; l < LANES; l++)
-        if (pend & (1U << (12 + l))) handle_edge(l, now);
+        if (pend & (1U << btn_pin[l])) handle_edge(l, now);
 }
 
 /* ---------- perintah dari PC lewat UART (diproses saat menunggu start) ---------- */
@@ -961,7 +964,12 @@ int main(void)
                 uint16_t f = 0;
                 __disable_irq();
                 frame_dirty = 0;
-                for (int l = 0; l < LANES; l++) f |= (uint16_t)lane_bits[l] << (4 * l);
+                for (int l = 0; l < LANES; l++) {
+                    uint8_t b = lane_bits[l];
+                    if (l & 1)                      // line 2 dan 4 (sisi bawah): balik urutan LED
+                        b = ((b & 1) << 3) | ((b & 2) << 1) | ((b & 4) >> 1) | ((b & 8) >> 3);
+                    f |= (uint16_t)b << (4 * l);
+                }
                 __enable_irq();
                 leds_write(f);
             }
@@ -980,7 +988,7 @@ int main(void)
             while (evq_tail != evq_head && winner == 0xFF) {
                 Event e = evq[evq_tail];
                 evq_tail = (evq_tail + 1) % EVQ_SIZE;
-                uint8_t team = e.lane >> 1;             // lane 0,1 -> A ; lane 2,3 -> B
+                uint8_t team = (e.lane & 1) ? 0 : 1;    // line 2,4 (bawah) -> A ; line 1,3 (atas) -> B
 
                 uart_putc('L'); uart_putc((char)('1' + e.lane)); uart_putc(' ');   // lane dicetak 1-4
                 uart_puts(res_name[e.res]); uart_putc(' ');
@@ -1030,7 +1038,7 @@ int main(void)
             servo_set_us(winner == 0 ? SERVO_MID_US - SERVO_SPAN_US : SERVO_MID_US + SERVO_SPAN_US);
             ui_status(winner == 0 ? "MENANG: TIM A" : "MENANG: TIM B");
             oled_flush_all();
-            leds_write(winner == 0 ? 0x00FF : 0xFF00);  // LED tim pemenang menyala
+            leds_write(winner == 0 ? 0xF0F0 : 0x0F0F);  // LED tim pemenang menyala
             play_tune(win_tune, sizeof(win_tune) / sizeof(win_tune[0]));
         } else {
             uart_puts("ZONK\r\n");
